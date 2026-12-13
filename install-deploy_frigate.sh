@@ -1,10 +1,12 @@
 #!/bin/bash
 SCRIPT_NAME="全能 NVR 部署与运维平台"
-SCRIPT_VERSION="5.1 Pro"
+SCRIPT_VERSION="5.2 Pro"
 DEFAULT_FRIGATE_DIR="/opt/frigate"
 DEFAULT_SHINOBI_DIR="/opt/shinobi"
 DEFAULT_GO2RTC_DIR="/opt/go2rtc"
 BACKUP_DIR="/opt/nvr_backups"
+CAMERA_DIR="/opt/nvr"
+CAMERA_DB="$CAMERA_DIR/cameras.conf"
 SERVICES=(frigate shinobi go2rtc)
 declare -A PROJECTS=(
     ["frigate"]="Frigate AI智能NVR"
@@ -25,6 +27,9 @@ GO2RTC_IMAGES=(
     "alexxit/go2rtc:latest"
     "ghcr.io/alexxit/go2rtc:latest"
 )
+RTSP_PATHS_HIK=("/Streaming/Channels/101" "/h264/ch1/main/av_stream")
+RTSP_PATHS_DAHUA=("/cam/realmonitor?channel=1&subtype=0")
+RTSP_PATHS_GENERIC=("/stream1" "/live/ch00_0" "/unicast/c1/s0/live" "/h264Preview_01_main" "/live" "/stream" "/1")
 HOST_ARCH=""
 HOST_IP=""
 DOCKER_PLATFORM=""
@@ -33,6 +38,8 @@ INSTALL_CMD=""
 SELECTED_IMAGE=""
 ASK_DIR=""
 INSTALLED_CONTAINERS=()
+SCAN_IPS=()
+SCAN_HINTS=()
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; BLUE='\033[0;34m'; CYAN='\033[0;36m'; RESET='\033[0m'
 banner() {
     clear
@@ -225,6 +232,14 @@ get_installed_containers() {
         fi
     done
 }
+installed_targets() {
+    local svc
+    for svc in go2rtc frigate; do
+        if docker ps -a --format '{{.Names}}' | grep -qx "$svc"; then
+            echo "$svc"
+        fi
+    done
+}
 prepare_container() {
     local name=$1
     if docker ps --format '{{.Names}}' | grep -qx "$name"; then
@@ -269,6 +284,16 @@ verify_container() {
     show_logs_on_failure "$name"
     return 1
 }
+wait_http() {
+    local url=$1 max=$2 i
+    for (( i=0; i<max; i+=3 )); do
+        if curl -fs --max-time 3 -o /dev/null "$url"; then
+            return 0
+        fi
+        sleep 3
+    done
+    return 1
+}
 get_service_dir() {
     local name=$1 dir
     dir=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' "$name" 2>/dev/null)
@@ -290,10 +315,385 @@ remove_service_data() {
     case $name in
         shinobi) rm -rf "$dir/config" "$dir/videos" "$dir/docker-compose.yml" ;;
         frigate) rm -rf "$dir/config" "$dir/media" "$dir/docker-compose.yml" ;;
-        go2rtc) rm -rf "$dir/go2rtc.yaml" "$dir/docker-compose.yml" ;;
+        go2rtc) rm -f "$dir"/go2rtc.yaml* "$dir/docker-compose.yml" ;;
     esac
     rmdir "$dir" 2>/dev/null
-    echo -e "${GREEN}[成功] 相关数据已清理。${RESET}"
+    echo -e "${GREEN}[成功] 相关数据已清理（摄像头库 $CAMERA_DB 已保留）。${RESET}"
+}
+url_encode() {
+    local s=$1 out="" i c
+    for (( i=0; i<${#s}; i++ )); do
+        c=${s:i:1}
+        case $c in
+            [a-zA-Z0-9.~_-]) out+=$c ;;
+            *) out+=$(printf '%%%02X' "'$c") ;;
+        esac
+    done
+    printf '%s' "$out"
+}
+backup_file() {
+    if [[ -f "$1" ]]; then
+        cp -f "$1" "$1.bak.$(date +%Y%m%d_%H%M%S)"
+    fi
+    return 0
+}
+init_camera_db() {
+    mkdir -p "$CAMERA_DIR" && touch "$CAMERA_DB" && chmod 600 "$CAMERA_DB"
+}
+camera_count() {
+    local n
+    n=$(grep -c . "$CAMERA_DB" 2>/dev/null)
+    echo "${n:-0}"
+}
+probe_rtsp() {
+    timeout 12 ffprobe -nostdin -v error -rtsp_transport tcp -select_streams v:0 -show_entries stream=codec_name,width,height -of csv=p=0 "$1" 2>/dev/null | head -n 1
+}
+identify_device() {
+    local ip=$1 user=$2 pass=$3 model
+    model=$(curl -s --digest -u "$user:$pass" --max-time 5 "http://$ip/ISAPI/System/deviceInfo" 2>/dev/null | sed -n 's:.*<model>\(.*\)</model>.*:\1:p' | head -n 1)
+    if [[ -z "$model" ]]; then
+        model=$(curl -s --digest -u "$user:$pass" --max-time 5 "http://$ip/cgi-bin/magicBox.cgi?action=getDeviceType" 2>/dev/null | sed -n 's/^type=//p' | tr -d '\r' | head -n 1)
+    fi
+    echo "$model"
+}
+write_go2rtc_config() {
+    local dir=$1 f name url
+    f="$dir/go2rtc.yaml"
+    mkdir -p "$dir" || return 1
+    backup_file "$f"
+    {
+        printf 'api:\n  listen: ":1984"\n'
+        if [[ -s $CAMERA_DB ]]; then
+            printf 'streams:\n'
+            while IFS='|' read -r name url; do
+                [[ -z "$name" ]] && continue
+                printf '  %s:\n    - "%s"\n' "$name" "$url"
+            done < "$CAMERA_DB"
+        else
+            printf 'streams: {}\n'
+        fi
+    } > "$f"
+    echo -e "${GREEN}--> go2rtc 配置已写入: $f${RESET}"
+}
+write_frigate_config() {
+    local dir=$1 f name url
+    f="$dir/config/config.yml"
+    mkdir -p "$dir/config" || return 1
+    backup_file "$f"
+    {
+        printf 'mqtt:\n  enabled: false\n'
+        printf 'detectors:\n  cpu1:\n    type: cpu\n'
+        printf 'record:\n  enabled: true\n  retain:\n    days: 7\n    mode: motion\n'
+        printf 'cameras:\n'
+        if [[ -s $CAMERA_DB ]]; then
+            while IFS='|' read -r name url; do
+                [[ -z "$name" ]] && continue
+                printf '  %s:\n    ffmpeg:\n      inputs:\n        - path: "%s"\n          roles:\n            - detect\n            - record\n' "$name" "$url"
+            done < "$CAMERA_DB"
+        else
+            printf '  dummy_camera:\n    ffmpeg:\n      inputs:\n        - path: "rtsp://admin:password@192.168.1.100:554/stream1"\n          roles:\n            - detect\n            - record\n'
+        fi
+    } > "$f"
+    echo -e "${GREEN}--> Frigate 配置已写入: $f${RESET}"
+}
+frigate_fps() {
+    curl -fs --max-time 5 http://127.0.0.1:5000/api/stats 2>/dev/null | python3 -c 'import sys,json;d=json.load(sys.stdin);print(d.get("cameras",{}).get(sys.argv[1],{}).get("camera_fps",0))' "$1" 2>/dev/null
+}
+health_check() {
+    local name=$1 state restarts cam url fps err
+    echo -e "\n${CYAN}========== 健康检查: $name ==========${RESET}"
+    state=$(docker inspect -f '{{.State.Status}}' "$name" 2>/dev/null)
+    restarts=$(docker inspect -f '{{.RestartCount}}' "$name" 2>/dev/null)
+    if [[ "$state" != "running" || "${restarts:-0}" -gt 0 ]]; then
+        echo -e "  ${RED}✘ 容器异常: 状态=${state:-未知}, 重启次数=${restarts:-未知}${RESET}"
+        show_logs_on_failure "$name"
+        return 1
+    fi
+    echo -e "  ${GREEN}✔ 容器运行中，无重启${RESET}"
+    case $name in
+        go2rtc)
+            if wait_http "http://127.0.0.1:1984/api/streams" 30; then
+                echo -e "  ${GREEN}✔ go2rtc API 正常 (端口 1984)${RESET}"
+            else
+                echo -e "  ${RED}✘ go2rtc API 无响应${RESET}"
+            fi
+            if [[ -s $CAMERA_DB ]]; then
+                while IFS='|' read -r cam url; do
+                    [[ -z "$cam" ]] && continue
+                    if [[ -n "$(probe_rtsp "$url")" ]]; then
+                        echo -e "  ${GREEN}✔ 摄像头 $cam: 视频流在线${RESET}"
+                    else
+                        echo -e "  ${RED}✘ 摄像头 $cam: 视频流不可达（检查 IP、账号密码、RTSP 是否开启）${RESET}"
+                    fi
+                done < "$CAMERA_DB"
+            else
+                echo -e "  ${YELLOW}- 尚未接入任何摄像头${RESET}"
+            fi
+            ;;
+        frigate)
+            if wait_http "http://127.0.0.1:5000/api/version" 90; then
+                echo -e "  ${GREEN}✔ Frigate API 正常 (端口 5000)${RESET}"
+                sleep 20
+                if [[ -s $CAMERA_DB ]]; then
+                    while IFS='|' read -r cam url; do
+                        [[ -z "$cam" ]] && continue
+                        fps=$(frigate_fps "$cam")
+                        if [[ ! "$fps" =~ ^[0-9.]+$ ]]; then
+                            echo -e "  ${YELLOW}- 摄像头 $cam: 无法获取运行状态（需要 python3）${RESET}"
+                        elif awk -v f="$fps" 'BEGIN{exit !(f>0)}'; then
+                            echo -e "  ${GREEN}✔ 摄像头 $cam: 正在处理画面 (${fps} fps)${RESET}"
+                        else
+                            echo -e "  ${RED}✘ 摄像头 $cam: 暂无画面，请检查地址或网络${RESET}"
+                        fi
+                    done < "$CAMERA_DB"
+                fi
+            else
+                echo -e "  ${RED}✘ Frigate API 无响应（可能仍在初始化）${RESET}"
+            fi
+            err=$(docker logs --tail 200 frigate 2>&1 | grep -iE 'error|unable|failed' | tail -n 1)
+            if [[ -n "$err" ]]; then
+                echo -e "  ${YELLOW}最近错误: ${err:0:160}${RESET}"
+            fi
+            ;;
+    esac
+    return 0
+}
+apply_service_config() {
+    local svc=$1 dir
+    dir=$(get_service_dir "$svc")
+    echo -e "\n${BLUE}>>> 更新 $svc 配置并重启服务...${RESET}"
+    case $svc in
+        go2rtc) write_go2rtc_config "$dir" || return 1 ;;
+        frigate) write_frigate_config "$dir" || return 1 ;;
+        *) return 0 ;;
+    esac
+    if ! docker restart "$svc" >/dev/null 2>&1; then
+        echo -e "${RED}[失败] 重启 $svc 失败。${RESET}"
+        show_logs_on_failure "$svc"
+        return 1
+    fi
+    if verify_container "$svc" 15; then
+        health_check "$svc"
+    fi
+}
+list_cameras() {
+    init_camera_db
+    if [[ ! -s $CAMERA_DB ]]; then
+        echo -e "${YELLOW}暂未接入任何摄像头。${RESET}"
+        return 1
+    fi
+    local i=1 cam url
+    printf "%-4s %-12s %s\n" "No." "名称" "地址（密码已隐藏）"
+    while IFS='|' read -r cam url; do
+        printf "%-4s %-12s %s\n" "$i" "$cam" "$(sed -E 's#(rtsp://[^:]+:)[^@]*@#\1****@#' <<<"$url")"
+        i=$((i+1))
+    done < "$CAMERA_DB"
+    return 0
+}
+manage_cameras() {
+    banner "$CYAN" "已接入摄像头管理"
+    list_cameras || { press_any_key; return; }
+    local sel total cam svc
+    read -p "请输入要删除的编号（回车取消）: " sel
+    [[ "$sel" =~ ^[0-9]+$ ]] || { press_any_key; return; }
+    total=$(camera_count)
+    if (( sel < 1 || sel > total )); then
+        echo -e "${RED}[错误] 编号无效。${RESET}"
+        press_any_key
+        return
+    fi
+    cam=$(sed -n "${sel}p" "$CAMERA_DB" | cut -d'|' -f1)
+    read -p "确定删除摄像头 [$cam] 并更新服务配置？[y/N]: " c
+    if [[ ! "$c" =~ ^[Yy]$ ]]; then
+        press_any_key
+        return
+    fi
+    sed -i "${sel}d" "$CAMERA_DB"
+    echo -e "${GREEN}[成功] 已从摄像头库移除 $cam。${RESET}"
+    while read -r svc; do
+        apply_service_config "$svc"
+    done < <(installed_targets)
+    press_any_key
+}
+add_camera_flow() {
+    local prefill_ip=$1 hint=$2
+    local -a targets paths
+    local ip port user pass name default_name model eu ep path url info found_url="" found_path="" c svc
+    mapfile -t targets < <(installed_targets)
+    if (( ${#targets[@]} == 0 )); then
+        echo -e "${RED}[提示] 尚未部署 go2rtc 或 Frigate，无法自动接入摄像头。请先完成部署。${RESET}"
+        press_any_key
+        return
+    fi
+    check_dependency ffprobe ffmpeg || { press_any_key; return; }
+    init_camera_db
+    read -p "摄像头 IP ${prefill_ip:+[默认 $prefill_ip]}: " ip
+    ip=${ip:-$prefill_ip}
+    if ! [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+        echo -e "${RED}[错误] IP 格式不正确。${RESET}"
+        press_any_key
+        return
+    fi
+    read -p "RTSP 端口 [默认 554]: " port
+    port=${port:-554}
+    if ! [[ "$port" =~ ^[0-9]+$ ]] || (( port < 1 || port > 65535 )); then
+        echo -e "${RED}[错误] 端口无效。${RESET}"
+        press_any_key
+        return
+    fi
+    read -p "摄像头用户名 [默认 admin]: " user
+    user=${user:-admin}
+    read -r -s -p "摄像头密码: " pass
+    echo ""
+    echo -e "${CYAN}--> 尝试识别设备型号...${RESET}"
+    model=$(identify_device "$ip" "$user" "$pass")
+    if [[ -n "$model" ]]; then
+        echo -e "${GREEN}--> 设备型号: $model${RESET}"
+        if [[ "$model" == DS-* ]]; then
+            hint=hik
+        fi
+    else
+        echo -e "${YELLOW}--> 未能通过 HTTP 识别型号，将直接探测视频流。${RESET}"
+    fi
+    default_name="cam$(( $(camera_count) + 1 ))"
+    read -p "摄像头名称（字母/数字/下划线）[默认 $default_name]: " name
+    name=${name:-$default_name}
+    if ! [[ "$name" =~ ^[A-Za-z0-9_]+$ ]]; then
+        echo -e "${RED}[错误] 名称只能包含字母、数字和下划线。${RESET}"
+        press_any_key
+        return
+    fi
+    if grep -q "^$name|" "$CAMERA_DB"; then
+        echo -e "${RED}[错误] 名称 $name 已存在，请先删除旧摄像头或更换名称。${RESET}"
+        press_any_key
+        return
+    fi
+    case $hint in
+        hik) paths=("${RTSP_PATHS_HIK[@]}" "${RTSP_PATHS_DAHUA[@]}" "${RTSP_PATHS_GENERIC[@]}") ;;
+        dahua) paths=("${RTSP_PATHS_DAHUA[@]}" "${RTSP_PATHS_HIK[@]}" "${RTSP_PATHS_GENERIC[@]}") ;;
+        *) paths=("${RTSP_PATHS_GENERIC[@]}" "${RTSP_PATHS_HIK[@]}" "${RTSP_PATHS_DAHUA[@]}") ;;
+    esac
+    eu=$(url_encode "$user")
+    ep=$(url_encode "$pass")
+    echo -e "\n${CYAN}--> 开始自动探测视频流地址（每个路径最多等待 12 秒）...${RESET}"
+    for path in "${paths[@]}"; do
+        url="rtsp://$eu:$ep@$ip:$port$path"
+        printf "    %-38s " "$path"
+        info=$(probe_rtsp "$url")
+        if [[ -n "$info" ]]; then
+            echo -e "${GREEN}可用 ($info)${RESET}"
+            found_url=$url
+            found_path=$path
+            break
+        fi
+        echo -e "${YELLOW}无响应${RESET}"
+    done
+    if [[ -z "$found_url" ]]; then
+        echo -e "\n${RED}[失败] 所有常见地址均无法取得视频流，请检查:${RESET}"
+        echo "  1. 用户名、密码是否正确（海康新设备需先激活并设置密码）"
+        echo "  2. 摄像头是否已开启 RTSP（海康: 配置 > 网络 > 高级配置 > 集成协议）"
+        echo "  3. RTSP 端口是否为 554，IP 是否正确"
+        echo "  4. 码流路径不在常见列表中，可用 VLC 确认后再手动写入 $CAMERA_DB"
+        press_any_key
+        return
+    fi
+    echo -e "${GREEN}--> 找到可用码流: $found_path${RESET}"
+    read -p "确认将 [$name] 接入 ${targets[*]} 并自动重启服务？[Y/n]: " c
+    if [[ "$c" =~ ^[Nn]$ ]]; then
+        echo -e "${BLUE}[已取消]${RESET}"
+        press_any_key
+        return
+    fi
+    printf '%s|%s\n' "$name" "$found_url" >> "$CAMERA_DB"
+    chmod 600 "$CAMERA_DB"
+    echo -e "${GREEN}--> 已写入摄像头库。${RESET}"
+    for svc in "${targets[@]}"; do
+        apply_service_config "$svc"
+    done
+    press_any_key
+}
+scan_network() {
+    banner "$BLUE" "局域网摄像头扫描"
+    check_dependency nmap nmap || { press_any_key; return; }
+    local default_subnet subnet raw groups ip ports hint tag rtsp idx=1 sel
+    default_subnet=$(ip -4 addr show | grep -oP '(?<=inet\s)\d+(\.\d+){3}/\d+' | grep -v '^127\.' | head -n 1)
+    read -p "请输入要扫描的网段 (直接回车默认: $default_subnet): " subnet
+    subnet=${subnet:-$default_subnet}
+    if [[ -z "$subnet" ]]; then
+        echo -e "${RED}[错误] 未指定网段。${RESET}"
+        press_any_key
+        return
+    fi
+    echo -e "\n${CYAN}正在扫描 $subnet，请稍候...${RESET}"
+    raw=$(nmap -p 80,554,5544,8000,8080,8099,37777 --open "$subnet" -oG - 2>/dev/null | awk '/Ports:/{ip=$2; sub(/.*Ports: /,""); n=split($0,a,", "); for(i=1;i<=n;i++) if(a[i] ~ /\/open\//){split(a[i],p,"/"); print ip, p[1]}}' | sort -u)
+    if [[ -z "$raw" ]]; then
+        echo -e "${RED}[结果] 未在该网段发现开放相关端口的设备。${RESET}"
+        press_any_key
+        return
+    fi
+    groups=$(awk '{a[$1]=a[$1]" "$2} END{for(i in a) print i, a[i]}' <<<"$raw" | sort -V)
+    SCAN_IPS=()
+    SCAN_HINTS=()
+    echo -e "\n${GREEN}扫描完成，发现以下设备（输入编号即可接入）：${RESET}"
+    echo "------------------------------------------------------------------------"
+    printf "%-4s %-16s %-18s %s\n" "No." "IP 地址" "开放端口" "设备推测"
+    echo "------------------------------------------------------------------------"
+    while read -r ip ports; do
+        hint=""
+        tag="Web 设备（可能是 NVR/摄像头管理页）"
+        if [[ " $ports " == *" 37777 "* ]]; then
+            hint=dahua
+            tag="大华 Dahua 私有端口"
+        elif [[ " $ports " == *" 8000 "* ]]; then
+            hint=hik
+            tag="海康 Hikvision 私有端口"
+        fi
+        rtsp="${YELLOW}无 RTSP${RESET}"
+        if [[ " $ports " == *" 554 "* || " $ports " == *" 5544 "* ]]; then
+            rtsp="${GREEN}RTSP 可用${RESET}"
+        fi
+        printf "%-4s %-16s %-18s %b %b\n" "$idx)" "$ip" "$ports" "$tag" "$rtsp"
+        SCAN_IPS+=("$ip")
+        SCAN_HINTS+=("$hint")
+        idx=$((idx+1))
+    done <<<"$groups"
+    echo "------------------------------------------------------------------------"
+    read -p "输入编号接入该摄像头（回车返回）: " sel
+    if [[ "$sel" =~ ^[0-9]+$ ]] && (( sel >= 1 && sel <= ${#SCAN_IPS[@]} )); then
+        add_camera_flow "${SCAN_IPS[$((sel-1))]}" "${SCAN_HINTS[$((sel-1))]}"
+    else
+        press_any_key
+    fi
+}
+health_all() {
+    banner "$CYAN" "全部服务健康检查"
+    get_installed_containers
+    if (( ${#INSTALLED_CONTAINERS[@]} == 0 )); then
+        echo -e "${YELLOW}当前未检测到任何服务。${RESET}"
+        press_any_key
+        return
+    fi
+    local svc
+    for svc in "${INSTALLED_CONTAINERS[@]}"; do
+        health_check "$svc"
+    done
+    press_any_key
+}
+camera_menu() {
+    banner "$CYAN" "摄像头中心"
+    echo "1. 扫描局域网并接入摄像头"
+    echo "2. 手动添加摄像头"
+    echo "3. 查看 / 删除已接入摄像头"
+    echo "4. 全部服务健康检查"
+    echo "0. 返回主菜单"
+    echo "----------------------------------------"
+    read -p "请选择 [0-4]: " op
+    case $op in
+        1) scan_network ;;
+        2) add_camera_flow "" "" ;;
+        3) manage_cameras ;;
+        4) health_all ;;
+    esac
 }
 deploy_shinobi() {
     banner "$GREEN" "部署 Shinobi (全功能监控 NVR)"
@@ -348,6 +748,11 @@ services:
 EOF
     echo -e "\n${BLUE}正在拉取并启动容器...${RESET}"
     if compose_up "$path" && verify_container shinobi 30; then
+        if wait_http "http://127.0.0.1:$port/" 60; then
+            echo -e "${GREEN}--> Web 服务响应正常。${RESET}"
+        else
+            echo -e "${YELLOW}--> Web 服务暂未响应，首次初始化可能较慢，请稍后访问。${RESET}"
+        fi
         echo -e "\n${GREEN}========================================${RESET}"
         echo -e "${GREEN}      Shinobi 部署成功!                 ${RESET}"
         echo -e "${GREEN}========================================${RESET}"
@@ -355,6 +760,7 @@ EOF
         echo -e "${BLUE}超级账号: ${YELLOW}admin@shinobi.video${RESET}"
         echo -e "${BLUE}初始密码: ${YELLOW}$super_pass${RESET}"
         echo -e "${YELLOW}提示: 若 config 目录原本已有数据，密码以原数据为准。${RESET}"
+        echo -e "${YELLOW}提示: Shinobi 需在 Web 界面手动添加摄像头，可使用“摄像头中心”扫描结果中的 IP 和 RTSP 地址。${RESET}"
         echo -e "${RED}安全提示: 请立即登录并修改密码。${RESET}"
     else
         echo -e "${RED}[失败] Shinobi 未能稳定运行，请根据上方日志排查。${RESET}"
@@ -372,7 +778,7 @@ deploy_frigate() {
     check_memory 4096 || { press_any_key; return; }
     echo -e "\n${CYAN}[步骤 1/3] 检测架构并匹配镜像${RESET}"
     select_image FRIGATE_IMAGES || { echo -e "${RED}[错误] 没有可用于 ${DOCKER_PLATFORM} 的 Frigate 镜像，请检查网络。${RESET}"; press_any_key; return; }
-    local image=$SELECTED_IMAGE
+    local image=$SELECTED_IMAGE use_dri=""
     echo -e "${GREEN}--> 已选择镜像: $image${RESET}"
     echo -e "\n${CYAN}[步骤 2/3] 检查端口${RESET}"
     check_ports 5000 8554 8555 || { press_any_key; return; }
@@ -381,7 +787,6 @@ deploy_frigate() {
     local path=$ASK_DIR
     mkdir -p "$path/config" "$path/media" || { echo -e "${RED}[错误] 无法创建目录 $path${RESET}"; press_any_key; return; }
     check_disk "$path" || { press_any_key; return; }
-    local use_dri=""
     if [[ -d /dev/dri && "$DOCKER_PLATFORM" == "linux/amd64" ]]; then
         use_dri=1
         echo -e "${GREEN}--> 检测到 /dev/dri，已挂载到容器（如需硬件解码请在 config.yml 中配置 hwaccel_args）。${RESET}"
@@ -389,54 +794,23 @@ deploy_frigate() {
         echo -e "${YELLOW}--> 未挂载显卡设备，将使用 CPU 处理，多路摄像头时 CPU 占用较高。${RESET}"
     fi
     {
-        cat <<EOF
-services:
-  frigate:
-    container_name: frigate
-    image: $image
-    platform: $DOCKER_PLATFORM
-    privileged: true
-    restart: unless-stopped
-    shm_size: "512mb"
-EOF
+        printf 'services:\n  frigate:\n    container_name: frigate\n    image: %s\n    platform: %s\n    privileged: true\n    restart: unless-stopped\n    shm_size: "512mb"\n' "$image" "$DOCKER_PLATFORM"
         if [[ -n "$use_dri" ]]; then
             printf '    devices:\n      - /dev/dri:/dev/dri\n'
         fi
-        cat <<'EOF'
-    volumes:
-      - ./config:/config
-      - ./media:/media/frigate
-      - /etc/localtime:/etc/localtime:ro
-    ports:
-      - "5000:5000"
-      - "8554:8554"
-      - "8555:8555/tcp"
-      - "8555:8555/udp"
-EOF
+        printf '    volumes:\n      - ./config:/config\n      - ./media:/media/frigate\n      - /etc/localtime:/etc/localtime:ro\n    ports:\n      - "5000:5000"\n      - "8554:8554"\n      - "8555:8555/tcp"\n      - "8555:8555/udp"\n'
     } > "$path/docker-compose.yml"
-    if [[ ! -f "$path/config/config.yml" ]]; then
-        cat > "$path/config/config.yml" <<'EOF'
-mqtt:
-  enabled: false
-detectors:
-  cpu1:
-    type: cpu
-cameras:
-  dummy_camera:
-    ffmpeg:
-      inputs:
-        - path: rtsp://admin:password@192.168.1.100:554/stream1
-          roles:
-            - detect
-            - record
-EOF
-    fi
+    [[ -f "$path/config/config.yml" ]] || write_frigate_config "$path"
     echo -e "\n${BLUE}正在拉取并启动容器...${RESET}"
     if compose_up "$path" && verify_container frigate 20; then
-        echo -e "\n${GREEN}[成功] Frigate 部署成功！${RESET}"
+        echo -e "\n${GREEN}[成功] Frigate 容器已稳定运行！${RESET}"
         echo -e "访问地址: ${GREEN}http://$HOST_IP:5000${RESET}"
-        echo -e "配置文件: ${YELLOW}$path/config/config.yml${RESET}"
-        echo -e "请将占位摄像头替换为真实 RTSP 地址，然后执行: ${YELLOW}docker restart frigate${RESET}"
+        read -p "是否现在接入摄像头（自动探测地址、写入配置并重启）？[Y/n]: " c
+        if [[ ! "$c" =~ ^[Nn]$ ]]; then
+            add_camera_flow "" ""
+            return
+        fi
+        health_check frigate
     else
         echo -e "${RED}[失败] Frigate 未能稳定运行，请根据上方日志排查。${RESET}"
     fi
@@ -455,15 +829,8 @@ deploy_go2rtc() {
     ask_dir "$DEFAULT_GO2RTC_DIR" || { press_any_key; return; }
     local path=$ASK_DIR
     mkdir -p "$path" || { echo -e "${RED}[错误] 无法创建目录 $path${RESET}"; press_any_key; return; }
-    if [[ ! -f "$path/go2rtc.yaml" ]]; then
-        cat > "$path/go2rtc.yaml" <<'EOF'
-api:
-  listen: ":1984"
-streams:
-  cam1:
-    - rtsp://user:pass@192.168.1.100:554/stream
-EOF
-    fi
+    init_camera_db
+    [[ -f "$path/go2rtc.yaml" ]] || write_go2rtc_config "$path"
     cat > "$path/docker-compose.yml" <<EOF
 services:
   go2rtc:
@@ -477,44 +844,16 @@ services:
 EOF
     echo -e "\n${BLUE}正在拉取并启动容器...${RESET}"
     if compose_up "$path" && verify_container go2rtc 10; then
-        echo -e "\n${GREEN}[成功] go2rtc 部署成功！${RESET}"
+        echo -e "\n${GREEN}[成功] go2rtc 容器已稳定运行！${RESET}"
         echo -e "访问地址: ${GREEN}http://$HOST_IP:1984${RESET}"
-        echo -e "配置文件: ${YELLOW}$path/go2rtc.yaml${RESET}（修改后执行 docker restart go2rtc）"
+        read -p "是否现在接入摄像头（自动探测地址、写入配置并重启）？[Y/n]: " c
+        if [[ ! "$c" =~ ^[Nn]$ ]]; then
+            add_camera_flow "" ""
+            return
+        fi
+        health_check go2rtc
     else
         echo -e "${RED}[失败] go2rtc 未能稳定运行，请根据上方日志排查。${RESET}"
-    fi
-    press_any_key
-}
-scan_network() {
-    banner "$BLUE" "局域网摄像头嗅探器 (RTSP)"
-    check_dependency nmap nmap || { press_any_key; return; }
-    local default_subnet subnet results
-    default_subnet=$(ip -4 addr show | grep -oP '(?<=inet\s)\d+(\.\d+){3}/\d+' | grep -v '^127\.' | head -n 1)
-    read -p "请输入要扫描的网段 (直接回车默认: $default_subnet): " subnet
-    subnet=${subnet:-$default_subnet}
-    if [[ -z "$subnet" ]]; then
-        echo -e "${RED}[错误] 未指定网段。${RESET}"
-        press_any_key
-        return
-    fi
-    echo -e "\n${CYAN}正在扫描 $subnet，请稍候...${RESET}"
-    results=$(nmap -p 80,554,8000,37777,5544,8099 --open "$subnet" -oG - 2>/dev/null | awk '/Ports:/ { ip=$2; for (i=4; i<=NF; i++) if ($i ~ /open/) { split($i, a, "/"); print ip " " a[1] } }' | sort -u)
-    if [[ -z "$results" ]]; then
-        echo -e "${RED}[结果] 未在该网段发现开放相关端口的设备。${RESET}"
-    else
-        echo -e "\n${GREEN}扫描完成！发现以下潜在的摄像头/NVR设备：${RESET}"
-        echo "------------------------------------------------"
-        echo -e "${YELLOW}IP 地址          开放端口及设备推测${RESET}"
-        echo "------------------------------------------------"
-        while read -r ip port; do
-            case "$port" in
-                554|5544) printf "%-16s ${GREEN}%s (标准 RTSP 视频流)${RESET}\n" "$ip" "$port" ;;
-                37777) printf "%-16s ${CYAN}%s (大华 Dahua 私有端口)${RESET}\n" "$ip" "$port" ;;
-                8000) printf "%-16s ${CYAN}%s (海康 Hikvision 私有端口)${RESET}\n" "$ip" "$port" ;;
-                *) printf "%-16s ${YELLOW}%s (可能是 Web 面板)${RESET}\n" "$ip" "$port" ;;
-            esac
-        done <<<"$results"
-        echo "------------------------------------------------"
     fi
     press_any_key
 }
@@ -536,6 +875,10 @@ backup_configs() {
     dir=$(get_service_dir go2rtc)
     if [[ -f "$dir/go2rtc.yaml" ]] && cp "$dir/go2rtc.yaml" "$BACKUP_DIR/go2rtc_$ts.yaml"; then
         echo -e "${GREEN}[成功] go2rtc 配置已备份 (来源: $dir)${RESET}"
+        count=$((count+1))
+    fi
+    if [[ -s $CAMERA_DB ]] && cp "$CAMERA_DB" "$BACKUP_DIR/cameras_$ts.conf"; then
+        echo -e "${GREEN}[成功] 摄像头库已备份${RESET}"
         count=$((count+1))
     fi
     if (( count == 0 )); then
@@ -637,7 +980,7 @@ main_menu() {
     echo -e "  ${CYAN}本机 IP: ${HOST_IP} | 架构: ${HOST_ARCH} (${DOCKER_PLATFORM})${RESET}"
     echo -e "${BLUE}╠══════════════════════════════════════════════╣${RESET}"
     echo -e "  1. ${GREEN}🚀 部署监控服务${RESET} (Frigate / Shinobi / go2rtc)"
-    echo -e "  2. ${CYAN}📡 扫描局域网摄像头${RESET} (自动寻找 RTSP 端口)"
+    echo -e "  2. ${CYAN}📡 摄像头中心${RESET} (扫描 / 一键接入 / 管理 / 健康检查)"
     echo -e "  3. ${YELLOW}⚙️  服务管理与备份${RESET} (启停、日志、打包配置)"
     echo -e "  4. ${RED}🗑️  卸载服务${RESET} (完全清理)"
     echo -e "  5. ${BLUE}⚡ 修复环境${RESET} (一键配置 Docker 国内加速源)"
@@ -651,6 +994,7 @@ main() {
     detect_package_manager
     detect_platform
     ensure_docker
+    init_camera_db
     while true; do
         main_menu
         read -p "请输入操作序号 [0-5]: " CHOICE
@@ -669,7 +1013,7 @@ main() {
                     3) deploy_go2rtc ;;
                 esac
                 ;;
-            2) scan_network ;;
+            2) camera_menu ;;
             3) manage_and_backup ;;
             4) uninstall_menu ;;
             5) set_docker_mirror ;;
