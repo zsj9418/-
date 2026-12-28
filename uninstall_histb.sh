@@ -9,6 +9,9 @@ declare -A CHECKED=()
 declare -A META_DESC=() META_SVCS=() META_DIRS=() META_PKGS=() META_TYPE=() META_SIZE=() META_STATUS=()
 declare -a SCAN_HISTB=() SCAN_PRE=()
 HR="────────────────────────────────────────────────────────"
+BACKUP_DIR="/root/preset-backup"
+BOOTARGS_DEV=""
+LAST_BOOTARGS_BAK=""
 log(){
   local l="${1:-INFO}"
   shift
@@ -60,9 +63,9 @@ init_meta(){
   def "cronweb"       "CronWeb 定时任务"        histb "cronweb"                                              "/etc/cronweb /var/lib/cronweb"                                               "cronweb-histb"
   def "ddns"          "DDNS 动态域名解析"        histb "ddns com.linkease.ddnstoshell"                        "/etc/ddns /etc/ddnsto /var/lib/ddns"                                         "ddns-histb"
   def "filebrowser"   "FileBrowser 文件管理"     histb "filebrowser"                                          "/etc/filebrowser /opt/filebrowser /var/lib/filebrowser"                      "filebrowser-histb"
-  def "frpc"          "FRP 内网穿透"            histb "frpc frps"                                            "/etc/frp /etc/frpc /etc/frps /opt/frp /var/lib/frpc"                         "frpc-histb"
+  def "frpc"          "FRP 内网穿透"            histb "frpc frps"                                            "/usr/bin/frpc /etc/systemd/system/frpc.service /etc/frp /etc/frpc /etc/frps /opt/frp /var/lib/frpc" "frpc-histb"
   def "h5ai"          "H5ai 轻量网盘"           histb "h5ai nginx"                                           "/etc/h5ai /var/lib/h5ai /var/www/h5ai"                                       "h5ai-histb"
-  def "linkease"      "易有云 远程访问"          histb "com.linkease.linkeasedaemon linkease"                 "/etc/linkease /opt/linkease /var/lib/linkease"                               "linkease-histb"
+  def "linkease"      "易有云 远程访问"          histb "com.linkease.linkeasedaemon linkease"                 "/usr/local/bin/linkease /etc/linkease /opt/linkease /var/lib/linkease"       "linkease-histb"
   def "aliyunpan"     "阿里云盘客户端"           histb "aliyunpan"                                            "/etc/aliyunpan /opt/aliyunpan /var/lib/aliyunpan /root/.aliyunpan"           "aliyunpan-histb"
   def "onedrive"      "OneDrive 网盘同步"        histb "onedrive"                                             "/etc/onedrive /opt/onedrive /var/lib/onedrive /root/.config/onedrive"        "onedrive-public-histb"
   def "wsdd"          "wsdd Windows网络发现"     histb "wsdd"                                                 "/etc/wsdd /var/lib/wsdd"                                                     "wsdd-histb"
@@ -88,6 +91,14 @@ init_meta(){
   def "mysql"         "MySQL 数据库"             pre   "mysql mysqld"                                         "/etc/mysql /var/lib/mysql /var/log/mysql"                                    "mysql-server mysql-common"
   def "wordpress"     "WordPress 博客"           pre   "wordpress"                                            "/var/www/wordpress /opt/wordpress"                                           ""
   def "v2ray"         "V2Ray/Xray 代理"          pre   "v2ray xray"                                           "/etc/v2ray /etc/xray /opt/v2ray /usr/local/etc/xray"                         ""
+  # ── 海纳思厂商框架 / 远控 / 遥测 (非 dpkg 包, 按文件/服务识别) ──
+  def "register-api"  "开机注册上报"            histb "register-api"                                          "/etc/systemd/system/register-api.service /usr/bin/register-api.sh /etc/register-api" ""
+  def "his-automount" "U盘自动挂载(厂商)"       histb ""                                                     "/sbin/automount"                                                             ""
+  def "net-status"    "网络状态进程(厂商)"      histb ""                                                     "/sbin/net_status"                                                            ""
+  def "system-init"   "厂商初始化/首启脚本"      histb "system-init"                                           "/etc/init.d/system-init.sh /etc/first_init.d /etc/first_init /etc/regname /etc/UUID /var/lib/bootargs" ""
+  def "histb-banner"  "厂商开机横幅"            histb ""                                                     "/etc/profile.d/90-bash-init.sh /etc/profile.d/99-helloworld.sh /var/etc"      ""
+  def "ddnsto"        "内网穿透客户端"          histb "com.linkease.ddnstoshell"                              "/usr/local/bin/ddnsto /etc/ddnsto"                                            ""
+  def "ramfree"       "定时清内存 cron"         histb ""                                                     ""                                                                            ""
 }
 calc_pkg_size(){
   local pkgs="${1:-}"
@@ -170,6 +181,7 @@ scan_all(){
     sz=$(calc_pkg_size "${META_PKGS[$name]:-}")
     META_SIZE["$name"]="$sz"
   done
+  scan_fw
 }
 fmt_status(){
   case "${1:-det}" in
@@ -591,6 +603,253 @@ interactive_select(){
   echo -e "\n  ${D}日志: ${LOG}${NC}"
   return 0
 }
+# ══════════════════════════════════════════════════════════
+#  方案一：内存优化 (MMZ 引导参数)
+#  原理：海纳思固件在 U-Boot 环境里用 mmz=ddr,0,0,<size>M 给
+#        硬件编解码/GPU 预留一大块内存 (默认 256M/64M/48M 等)，
+#        这块内存对纯内核/服务器用途完全用不到，压缩它即可把
+#        内存还给系统。引导参数存放在 /dev/mmcblk0p2 (bootargs)，
+#        格式为 4 字节小端 CRC32 + 以 \0 分隔的 key=value。
+#        本模块自动定位分区、校验 CRC、改写 mmz 并重算 CRC。
+# ══════════════════════════════════════════════════════════
+scan_fw(){
+  local known_fw=( register-api his-automount net-status system-init histb-banner ddnsto linkease frpc ramfree )
+  local name pk svc d ffound falready n2 st svc_running sz
+  for name in "${known_fw[@]}"; do
+    [[ -z "${META_DESC[$name]:-}" ]] && continue
+    ffound=false
+    for pk in ${META_PKGS[$name]:-}; do
+      echo "$DPKG_CACHE" | grep -qE "^(ii|rc)\s+${pk}\s" && ffound=true && break
+    done
+    if [[ "$ffound" == "false" ]]; then
+      for svc in ${META_SVCS[$name]:-}; do
+        echo "$UNIT_CACHE" | grep -q "$svc" && ffound=true && break
+      done
+    fi
+    if [[ "$ffound" == "false" ]]; then
+      for d in ${META_DIRS[$name]:-}; do
+        [[ -e "$d" ]] && ffound=true && break
+      done
+    fi
+    if [[ "$ffound" == "false" && "$name" == "ramfree" ]]; then
+      crontab -l 2>/dev/null | grep -qi "ramfree" && ffound=true
+    fi
+    [[ "$ffound" == "false" ]] && continue
+    falready=false
+    for n2 in "${SCAN_HISTB[@]}" "${SCAN_PRE[@]}"; do
+      [[ "$n2" == "$name" ]] && falready=true && break
+    done
+    [[ "$falready" == "true" ]] && continue
+    SCAN_PRE+=("$name")
+    st="det"
+    for d in ${META_DIRS[$name]:-}; do [[ -e "$d" ]] && st="inst" && break; done
+    svc_running=false
+    for svc in ${META_SVCS[$name]:-}; do
+      systemctl is-active --quiet "$svc" 2>/dev/null && svc_running=true && break
+    done
+    [[ "$svc_running" == "true" ]] && st="run"
+    META_STATUS["$name"]="$st"
+    sz=$(calc_pkg_size "${META_PKGS[$name]:-}")
+    META_SIZE["$name"]="$sz"
+  done
+}
+detect_bootargs_dev(){
+  BOOTARGS_DEV=""
+  local parts p idx=0
+  parts=$(cat /proc/cmdline 2>/dev/null | tr ' ' '\n' | sed -n 's/^blkdevparts=[^:]*://p' | head -1 || true)
+  if [[ -n "$parts" ]]; then
+    local IFS=','
+    for p in $parts; do
+      idx=$(( idx + 1 ))
+      [[ "$p" == *"(bootargs)"* ]] && { BOOTARGS_DEV="/dev/mmcblk0p${idx}"; break; }
+    done
+  fi
+  if [[ -z "$BOOTARGS_DEV" ]]; then
+    local cand
+    for cand in /dev/mmcblk0p2 /dev/mmcblk0p1 /dev/mmcblk0p3 /dev/mmcblk0p4; do
+      [[ -b "$cand" ]] || continue
+      if dd if="$cand" bs=1 count=512 2>/dev/null | grep -qa "bootcmd="; then
+        BOOTARGS_DEV="$cand"; break
+      fi
+    done
+  fi
+  [[ -n "$BOOTARGS_DEV" && -b "$BOOTARGS_DEV" ]]
+}
+envtool(){
+  python3 - "$@" <<'PYEOF'
+import sys, os, zlib, re, struct
+
+def probe(dev):
+    with open(dev, 'rb') as f:
+        data = f.read(0x100000)
+    if len(data) < 8:
+        return None, None, data
+    for sz in (0x10000, 0x8000, 0x20000, 0x40000, 0x2000, 0x80000, 0x100000, 0x4000, 0x1000):
+        if sz > len(data):
+            continue
+        stored = struct.unpack('<I', data[:4])[0]
+        if (zlib.crc32(data[4:sz]) & 0xffffffff) == stored:
+            return sz, stored, data
+    return None, None, data
+
+def main():
+    if len(sys.argv) < 3:
+        print("ERR usage"); return 2
+    dev, action = sys.argv[1], sys.argv[2]
+    sz, stored, data = probe(dev)
+    if sz is None:
+        print("ERR crc-mismatch"); return 3
+    if action == "probe":
+        print("SIZE=0x%x" % sz)
+        print("CRC=0x%08x" % stored)
+        for t in data[4:sz].split(b'\x00'):
+            if t.startswith(b'bootargs') and b'mmz=ddr' in t:
+                print("VAR=" + t.decode('latin-1'))
+        return 0
+    if action == "set":
+        if len(sys.argv) < 4:
+            print("ERR target"); return 2
+        target = sys.argv[3].encode()
+        toks = data[4:sz].split(b'\x00')
+        changed = []
+        for i, t in enumerate(toks):
+            if t.startswith(b'bootargs') and b'mmz=ddr,0,0,' in t:
+                nt = re.sub(rb'mmz=ddr,0,0,\d+M', b'mmz=ddr,0,0,' + target, t)
+                if nt != t:
+                    changed.append((t.decode('latin-1'), nt.decode('latin-1')))
+                    toks[i] = nt
+        if not changed:
+            print("NOCHANGE"); return 0
+        blob = b'\x00'.join(toks)[:sz-4].ljust(sz-4, b'\x00')
+        crc = zlib.crc32(blob) & 0xffffffff
+        out = struct.pack('<I', crc) + blob
+        with open(dev, 'r+b') as f:
+            f.seek(0); f.write(out); f.flush(); os.fsync(f.fileno())
+        with open(dev, 'rb') as f:
+            chk = f.read(sz)
+        ok = (zlib.crc32(chk[4:]) & 0xffffffff) == struct.unpack('<I', chk[:4])[0]
+        print("NEWCRC=0x%08x" % crc)
+        print("VERIFY=" + ("OK" if ok else "FAIL"))
+        for o, n in changed:
+            print("CHG=" + o + "  =>  " + n)
+        return 0
+    print("ERR action"); return 2
+
+sys.exit(main())
+PYEOF
+}
+backup_bootargs(){
+  [[ -z "$BOOTARGS_DEV" ]] && return 0
+  mkdir -p "$BACKUP_DIR"
+  local bf="$BACKUP_DIR/bootargs-$(date +%Y%m%d_%H%M%S).img"
+  if dd if="$BOOTARGS_DEV" of="$bf" bs=64k 2>/dev/null; then
+    LAST_BOOTARGS_BAK="$bf"
+    log INFO "引导分区已备份: $bf"
+  else
+    log WARN "引导分区备份失败"
+  fi
+  return 0
+}
+mem_optimize(){
+  clear
+  echo -e "${W}$HR${NC}"
+  echo -e "  方案一 · 内存优化  (MMZ 引导参数)"
+  echo -e "${W}$HR${NC}"
+  if ! command -v python3 >/dev/null 2>&1; then
+    log ERR "需要 python3 支持，当前系统未安装"
+    echo -e "\n  ${D}按回车返回${NC}"; read -r _ || true
+    return 0
+  fi
+  if ! detect_bootargs_dev; then
+    log ERR "未找到引导参数 (bootargs) 分区，无法优化"
+    echo -e "\n  ${D}按回车返回${NC}"; read -r _ || true
+    return 0
+  fi
+  log INFO "引导参数分区: $BOOTARGS_DEV"
+  local probe esz ecrc cur phys
+  probe=$(envtool "$BOOTARGS_DEV" probe || true)
+  if ! echo "$probe" | grep -q "^SIZE="; then
+    log ERR "无法解析 U-Boot 环境 (CRC 校验失败，固件格式可能不同)"
+    echo -e "  ${D}$(echo "$probe" | head -3)${NC}"
+    echo -e "\n  ${D}按回车返回${NC}"; read -r _ || true
+    return 0
+  fi
+  esz=$(echo "$probe" | sed -n 's/^SIZE=//p')
+  ecrc=$(echo "$probe" | sed -n 's/^CRC=//p')
+  cur=$(grep -oE 'mmz=ddr,0,0,[0-9]+M' /proc/cmdline 2>/dev/null | head -1 | grep -oE '[0-9]+M' || true)
+  phys=$(grep MemTotal /proc/meminfo | awk '{printf "%.0f", $2/1024}')
+  echo ""
+  echo -e "  ${W}当前 bootargs 中的 MMZ 预留:${NC}"
+  echo "$probe" | grep '^VAR=' | sed 's/^VAR=//; s/^/    /' || true
+  echo ""
+  echo -e "  环境大小: ${C}${esz}${NC}    校验: ${C}${ecrc}${NC}"
+  echo -e "  当前生效 mmz: ${Y}${cur:-未知}${NC}"
+  echo -e "  当前可见内存: ${Y}${phys}MB${NC}    物理内存: 1024MB"
+  echo ""
+  echo -e "${W}$HR${NC}"
+  echo -e "  ${W}选择目标 mmz 值${NC}   (越小 → 还给系统的内存越多，风险越大)"
+  echo -e "   ${G}1${NC}  64M   保守    预计回收约 190MB"
+  echo -e "   ${G}2${NC}  32M   推荐    预计回收约 220MB"
+  echo -e "   ${G}3${NC}  16M   激进    预计回收约 240MB (含约 16MB 帧缓冲)"
+  echo -e "   ${R}4${NC}  0M    极限    回收最多，可能无法开机"
+  echo -e "   ${W}5${NC}  自定义"
+  echo -e "   ${W}b${NC}  仅备份引导分区"
+  echo -e "   ${W}q${NC}  返回"
+  echo -e "${W}$HR${NC}"
+  local sel target
+  read -rp "  请选择 [1-5/b/q]: " sel || true
+  case "$sel" in
+    1) target="64M" ;;
+    2) target="32M" ;;
+    3) target="16M" ;;
+    4) target="0M" ;;
+    5) read -rp "  输入 mmz 大小 (如 24M): " target || true
+       [[ "$target" =~ ^[0-9]+M$ ]] || { log ERR "格式错误，应为 <数字>M"; return 0; } ;;
+    b|B) backup_bootargs; echo -e "\n  ${D}按回车返回${NC}"; read -r _ || true; return 0 ;;
+    q|Q) return 0 ;;
+    *) log WARN "无效选择"; return 0 ;;
+  esac
+  if [[ "$target" == "$cur" ]]; then
+    log WARN "当前 mmz 已是 ${target}，无需修改"
+    echo -e "\n  ${D}按回车返回${NC}"; read -r _ || true
+    return 0
+  fi
+  echo ""
+  echo -e "  ${R}⚠ 即将把 bootargs 中的 mmz 由 ${cur:-?} 改为 ${target}${NC}"
+  echo -e "  ${R}⚠ 修改引导参数存在无法开机的风险。脚本会自动备份，可回滚。${NC}"
+  read -rp "  确认执行请输入 YES: " ok || true
+  [[ "$ok" == "YES" || "$ok" == "yes" ]] || { log INFO "已取消"; return 0; }
+  if [[ "$DRY" == "true" ]]; then
+    log INFO "[DRY-RUN] 将把 mmz 改为 ${target} (未写入)"
+    echo -e "\n  ${D}按回车返回${NC}"; read -r _ || true
+    return 0
+  fi
+  backup_bootargs
+  local res
+  res=$(envtool "$BOOTARGS_DEV" set "$target" || true)
+  echo "$res" | sed 's/^/    /' || true
+  if echo "$res" | grep -q "^VERIFY=OK"; then
+    log INFO "写入成功并校验通过 (mmz=${target})"
+    echo ""
+    log ACT "需要重启才能生效"
+    read -rp "  现在重启? [y/N]: " rb || true
+    if [[ "$rb" =~ ^[yY]$ ]]; then
+      sync
+      log INFO "系统即将重启..."
+      sleep 1
+      reboot || /sbin/reboot
+    else
+      log INFO "已写入。请稍后自行执行 reboot 生效"
+    fi
+  else
+    log ERR "写入校验失败! 尝试回滚..."
+    if [[ -n "$LAST_BOOTARGS_BAK" && -f "$LAST_BOOTARGS_BAK" ]]; then
+      dd if="$LAST_BOOTARGS_BAK" of="$BOOTARGS_DEV" bs=64k conv=fsync 2>/dev/null && log INFO "已回滚到备份" || log ERR "回滚失败"
+    fi
+  fi
+  echo -e "\n  ${D}按回车返回${NC}"; read -r _ || true
+  return 0
+}
 secure_ssh(){
   clear
   local cfg="/etc/ssh/sshd_config"
@@ -759,7 +1018,7 @@ main_menu(){
     free_now=$(disk_free_kb)
     clear
     echo -e "${W}$HR${NC}"
-    echo -e "  海纳思 (histb) 系统清理工具 v1.2 "
+    echo -e "  海纳思 (histb) 系统清理工具 v1.3 "
     echo -e "${W}$HR${NC}"
     printf "  当前可用存储   ${G}%s${NC}\n" "$(fmt_kb "$free_now")"
     printf "  扫描结果       仓库包 ${C}%d${NC} 个   预装/扩展 ${M}%d${NC} 个\n" \
@@ -774,9 +1033,10 @@ main_menu(){
     echo -e "  ${W}4${NC}  深度系统清理   孤立包 / rc残留 / APT缓存 / 旧日志"
     echo -e "  ${W}5${NC}  SSH 安全加固   端口 / 密钥认证 / 超时 / Root权限"
     echo -e "  ${W}6${NC}  系统健康检查   包状态 / 失败服务 / 端口 / 磁盘 / 内存"
+    echo -e "  ${W}7${NC}  内存优化(MMZ)  压缩引导参数内存预留，把内存还给系统"
     echo -e "  ${R}q${NC}  退出"
     echo -e "${W}$HR${NC}"
-    read -rp "  请选择 [1-6/q]: " choice || true
+    read -rp "  请选择 [1-7/q]: " choice || true
     case "$choice" in
       1) interactive_select "histb" ;;
       2) interactive_select "pre"   ;;
@@ -790,6 +1050,7 @@ main_menu(){
         ;;
       5) secure_ssh   ;;
       6) health_check ;;
+      7) mem_optimize ;;
       q|Q) echo -e "\n${G}再见！${NC}\n"; exit 0 ;;
       *) log WARN "无效输入: $choice" ;;
     esac
